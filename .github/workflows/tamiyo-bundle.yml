@@ -1,0 +1,93 @@
+name: Tamiyo engine bundle
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '17 4 * * 1'
+
+permissions:
+  contents: read
+
+concurrency: tamiyo-bundle
+
+jobs:
+  build:
+    if: github.repository_owner != 'Card-Forge'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      commit: ${{ steps.version.outputs.commit }}
+      fresh: ${{ steps.version.outputs.fresh }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: ours
+          sparse-checkout: tamiyo
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          repository: Card-Forge/forge
+          ref: master
+          path: forge
+          persist-credentials: false
+      - id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          commit=$(git -C forge rev-parse HEAD)
+          ours=$(git -C ours rev-parse HEAD:tamiyo)
+          tag="tamiyo-$(TZ=UTC git -C forge log -1 --date=format-local:%Y%m%d --format=%cd)-${commit:0:8}-${ours:0:4}"
+          fresh=true
+          if gh release view "$tag" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then fresh=false; fi
+          printf 'commit=%s\ntag=%s\nfresh=%s\n' "$commit" "$tag" "$fresh" >> "$GITHUB_OUTPUT"
+      - if: steps.version.outputs.fresh == 'true'
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: maven
+          cache-dependency-path: forge/**/pom.xml
+      - name: Apply our patches
+        if: steps.version.outputs.fresh == 'true'
+        run: |
+          shopt -s nullglob
+          for p in "$PWD"/ours/tamiyo/patches/*.patch; do git -C forge apply --verbose "$p"; done
+      - name: Build Forge
+        if: steps.version.outputs.fresh == 'true'
+        working-directory: forge
+        run: mvn -q -B -DskipTests -Dcheckstyle.skip -pl forge-gui-desktop -am package
+      - name: Pack and check
+        if: steps.version.outputs.fresh == 'true'
+        run: |
+          python3 ours/tamiyo/bundle.py build forge out
+          python3 ours/tamiyo/bundle.py check forge out
+      - if: steps.version.outputs.fresh == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: bundle
+          path: |
+            out/tamiyo-forge.tar.xz
+            out/tamiyo-forge.tar.xz.sha256
+          if-no-files-found: error
+
+  # Apart from the build, so that code from outside never runs with permission to write here.
+  publish:
+    needs: build
+    if: needs.build.outputs.fresh == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: bundle
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.build.outputs.tag }}
+          COMMIT: ${{ needs.build.outputs.commit }}
+        run: |
+          sha256sum -c tamiyo-forge.tar.xz.sha256
+          gh release create "$TAG" tamiyo-forge.tar.xz tamiyo-forge.tar.xz.sha256 -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "Engine for Tamiyo's Journal, $TAG" \
+            --notes "Built from https://github.com/Card-Forge/forge/tree/$COMMIT with the patches in tamiyo/patches. GPL-3.0."
